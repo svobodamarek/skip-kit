@@ -1,5 +1,4 @@
 // Copyright 2025–2026 Skip
-// SPDX-License-Identifier: MPL-2.0
 #if !SKIP_BRIDGE
 import Foundation
 import SwiftUI
@@ -105,7 +104,7 @@ public enum MailComposer {
         intent.setData(Uri.parse("mailto:"))
         return intent.resolveActivity(context.getPackageManager()) != nil
         #elseif os(iOS)
-        return MFMailComposeViewController.canSendMail()
+        return MainActor.assumeIsolated { MFMailComposeViewController.canSendMail() }
         #else
         return false
         #endif

@@ -1,9 +1,4 @@
-// swift-tools-version: 5.9
-// This is a Skip (https://skip.dev) package,
-// containing a Swift Package Manager project
-// that will use the Skip build plugin to transpile the
-// Swift Package, Sources, and Tests into an
-// Android Gradle Project with Kotlin sources and JUnit tests.
+// swift-tools-version: 6.1
 import PackageDescription
 
 let package = Package(
@@ -14,8 +9,8 @@ let package = Package(
         .library(name: "SkipKit", targets: ["SkipKit"]),
     ],
     dependencies: [
-        .package(url: "https://github.com/svobodamarek/skip.git", branch: "main"),
-        .package(url: "https://github.com/svobodamarek/skip-ui.git", branch: "feature/telegram")
+        .package(url: "https://github.com/svobodamarek/skip.git", branch: "feature/android-parity"),
+        .package(url: "https://github.com/svobodamarek/skip-ui.git", branch: "feature/android-parity")
     ],
     targets: [
         .target(name: "SkipKit", dependencies: [.product(name: "SkipUI", package: "skip-ui")], resources: [.process("Resources")], plugins: [.plugin(name: "skipstone", package: "skip")]),
@@ -24,7 +19,7 @@ let package = Package(
 )
 
 if Context.environment["SKIP_BRIDGE"] ?? "0" != "0" {
-    package.dependencies += [.package(url: "https://github.com/svobodamarek/skip-fuse-ui.git", branch: "feature/telegram")]
+    package.dependencies += [.package(url: "https://github.com/svobodamarek/skip-fuse-ui.git", branch: "feature/android-parity")]
     package.targets.forEach({ target in
         target.dependencies += [.product(name: "SkipFuseUI", package: "skip-fuse-ui")]
     })

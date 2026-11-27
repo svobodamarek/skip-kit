@@ -1,5 +1,4 @@
 // Copyright 2025–2026 Skip
-// SPDX-License-Identifier: MPL-2.0
 #if !SKIP_BRIDGE
 import Foundation
 import SwiftUI
@@ -126,7 +125,7 @@ extension View {
             }
             #elseif os(macOS)
             // macOS does not have SFSafariViewController; fall back to system browser
-            self.onChange(of: isPresented.wrappedValue) { oldPresented, newPresented in
+            self.onChange(of: isPresented.wrappedValue) { newPresented in
                 if newPresented {
                     NSWorkspace.shared.open(url)
                     isPresented.wrappedValue = false
@@ -204,7 +203,8 @@ private struct SafariViewWrapper: UIViewControllerRepresentable {
     }
 }
 
-private class SafariCoordinator: NSObject, SFSafariViewControllerDelegate {
+@MainActor
+private class SafariCoordinator: NSObject, @preconcurrency SFSafariViewControllerDelegate {
     let parent: SafariViewWrapper
 
     init(parent: SafariViewWrapper) {

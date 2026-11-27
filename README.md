@@ -392,12 +392,13 @@ let granted = await PermissionManager.requestPermission("android.permission.SEND
 ## Camera and Media selection
 
 The `View.withMediaPicker(type:isPresented:selectedImageURL:)` extension function
-can be used to enable the acquisition of an image from either the system camera 
-or the user's media library. 
+can be used to enable the acquisition of an image from either the system camera
+or the user's media library. To support picking multiple images from the media
+library, use `View.withMediaPicker(type:isPresented:allowsMultipleSelection:selectedImageURLs:)`.
 
-On iOS, this camera selector will be presented in a `fullScreenCover` view, 
-whereas the media library browser will be presented in a `sheet`. In both cases,
-a standad `UIImagePickerController` will be used to acquire the media.
+On iOS, this camera selector will be presented in a `fullScreenCover` view,
+whereas the media library browser will be presented in a `sheet`. The camera
+uses `UIImagePickerController`, while the media library uses `PHPickerViewController`.
 
 On Android, the camera and library browser will be activated through 
 an Intent after querying for the necessary permissions.
@@ -414,14 +415,40 @@ import SkipKit
 /// which can be observed with `onChange` to perform an action when the media URL is acquired.
 struct MediaButton : View {
     let type: MediaPickerType // either .camera or .library
+    @State var showPicker = false
     @Binding var selectedImageURL: URL?
-    @State private var showPicker = false
 
     var body: some View {
         Button(type == .camera ? "Take Photo" : "Select Media") {
             showPicker = true // activate the media picker
         }
-        .withMediaPicker(type: .camera, isPresented: $showPicker, selectedImageURL: $selectedImageURL)
+        .withMediaPicker(
+            type: type,
+            isPresented: $showPicker,
+            selectedImageURL: $selectedImageURL
+        )
+    }
+}
+```
+
+For multiple media library selections, bind to an array of URLs and pass
+`allowsMultipleSelection: true`:
+
+```swift
+struct MultiMediaButton: View {
+    @Binding var selectedImageURLs: [URL]
+    @State private var showPicker = false
+
+    var body: some View {
+        Button("Select Media") {
+            showPicker = true
+        }
+        .withMediaPicker(
+            type: .library,
+            isPresented: $showPicker,
+            allowsMultipleSelection: true,
+            selectedImageURLs: $selectedImageURLs
+        )
     }
 }
 ```
@@ -499,7 +526,7 @@ For an example of a properly configured project, see the Photo Chat sample appli
 
 ## Document Picker
 
-The `View.withDocumentPicker(isPresented: Binding<Bool>, allowedContentTypes: [UTType], selectedDocumentURL: Binding<URL?>, selectedFilename: Binding<String?>, selectedFileMimeType: Binding<String?>)` extension function can be used to select a document of the specified UTType from the device to use in the App. 
+The `View.withDocumentPicker(isPresented: Binding<Bool>, allowedContentTypes: [UTType], selectedDocumentURL: Binding<URL?>, selectedFilename: Binding<String?>, selectedFileMimeType: Binding<String?>)` extension function can be used to select a document of the specified UTType from the device to use in the App. To support picking multiple documents, use `View.withDocumentPicker(isPresented:allowedContentTypes:allowsMultipleSelection:selectedDocumentURLs:selectedFilenames:selectedFileMimeTypes:)`.
 
 On iOS it will use an instance of `FileImporter` to display the system file picker, essentially allowing to select a file from the Files application, while on Android it relies on the the system document picker via the Activity result for the `ACTION_OPEN_DOCUMENT`. Once the user selects a file it will receive an `uri`, that need to be parsed to be used outside the scope of the caller. For doing so it will copy the file inside the App cache folder and expose the cached url instead of the original picked file url. 
 
@@ -510,8 +537,37 @@ Button("Pick Document") {
     presentPreview = true
 }
 .buttonStyle(.borderedProminent)
-.withDocumentPicker(isPresented: $presentPreview, allowedContentTypes: [.image, .pdf], selectedDocumentURL: $selectedDocument, selectedFilename: $filename, selectedFileMimeType: $mimeType)
+.withDocumentPicker(
+    isPresented: $presentPreview,
+    allowedContentTypes: [.image, .pdf],
+    selectedDocumentURL: $selectedDocument,
+    selectedFilename: $filename,
+    selectedFileMimeType: $mimeType
+)
 ```
+
+For multiple document selections, bind to arrays of selected URLs, filenames,
+and MIME types:
+
+```swift
+Button("Pick Documents") {
+    presentPreview = true
+}
+.buttonStyle(.borderedProminent)
+.withDocumentPicker(
+    isPresented: $presentPreview,
+    allowedContentTypes: [.image, .pdf],
+    allowsMultipleSelection: true,
+    selectedDocumentURLs: $selectedDocuments,
+    selectedFilenames: $filenames,
+    selectedFileMimeTypes: $mimeTypes
+)
+```
+
+On Android, the system document picker controls the multiple-selection user
+interface. Depending on the provider, tapping a document may immediately return
+that single item; selecting multiple documents typically requires entering the
+picker's selection mode, for example by long-pressing the first item.
 
 ### Security-Scoped URLs on iOS
 
@@ -541,9 +597,41 @@ On iOS, files selected through the system document picker are *security-scoped* 
 }
 ```
 
-This is only needed on iOS — Android handles file access differently by copying the selected file to the app's cache directory before returning the URL, so the `#if !SKIP` guard ensures the security-scoped calls are skipped on Android.
+This is only needed on iOS — Android handles file access differently by copying the selected file to the app's cache directory before returning the URL, so the `#if !SKIP` guard ensures the security-scoped calls are skipped on Android. The same applies when using the array-based `selectedDocumentURLs` binding.
 
 If you only need to display the file (e.g., pass it to a `DocumentPreview`) without reading its contents, re-acquiring access may not be necessary.
+
+## Document Exporter
+
+The `View.withDocumentExporter(isPresented:contentType:documentURL:onCompletion:)` extension function can be used to export a local file to a user-selected destination.
+
+On iOS, it uses SwiftUI's `fileExporter` to display the system export dialog. On Android, it uses the system document creator via `ACTION_CREATE_DOCUMENT` and copies the source file to the selected location.
+
+For example:
+
+```swift
+Button("Export Photo") {
+    if let url = Bundle.module.url(forResource: "photo", withExtension: "png") {
+        exportDocumentURL = url
+        presentDocumentExporter = true
+    }
+}
+.buttonStyle(.borderedProminent)
+.withDocumentExporter(
+    isPresented: $presentDocumentExporter,
+    contentType: .png,
+    documentURL: exportDocumentURL
+) { result in
+    switch result {
+    case .success(let url):
+        print("Exported to \(url)")
+    case .failure(let error):
+        print("Export failed: \(error)")
+    }
+}
+```
+
+On Android, `documentURL` must point to a real file that the app can read. Bundle resources may resolve to `jar:file:` URLs inside the APK, so copy bundled data to the app cache before exporting it.
 
 ## Mail Composer
 
@@ -827,6 +915,96 @@ extension View {
 }
 ```
 
+## BiometricAuthentication
+
+SkipKit provides a cross-platform biometric authentication API for checking the available biometric capability and presenting the platform authentication prompt.
+
+### Checking Availability
+
+Use `BiometricAuthentication.authenticationType` to check whether biometric authentication is available. On iOS, SkipKit reports the concrete biometric type as `.fingerprint` for Touch ID or `.facialRecognition` for Face ID. On Android, SkipKit reports `.unspecified` because Android exposes biometric availability without reliably identifying the active biometric modality.
+
+```swift
+import SkipKit
+
+switch BiometricAuthentication.authenticationType {
+case .fingerprint:
+    print("Fingerprint authentication is available")
+case .facialRecognition:
+    print("Facial recognition is available")
+case .unspecified:
+    print("Biometric authentication is available")
+case .none:
+    print("No biometric authentication is available")
+}
+```
+
+For simple availability checks, use `canAuthenticate`:
+
+```swift
+if BiometricAuthentication.canAuthenticate {
+    print("Biometric authentication can be used")
+}
+```
+
+### Authenticating
+
+Call `authenticate(localizedReason:allowsDeviceCredentialFallback:completion:)` to show the system biometric authentication prompt:
+
+```swift
+BiometricAuthentication.authenticate(
+    localizedReason: "Unlock the app"
+) { result in
+    switch result {
+    case .success:
+        print("Authenticated")
+    case .cancelled:
+        print("Cancelled")
+    case .failed:
+        print("Failed")
+    case .unavailable:
+        print("Unavailable")
+    }
+}
+```
+
+By default, `allowsDeviceCredentialFallback` is `false`. On Android, this means the biometric prompt shows a cancel button. If you set `allowsDeviceCredentialFallback` to `true`, Android allows the device PIN, pattern, or password as a system fallback instead:
+
+```swift
+BiometricAuthentication.authenticate(
+    localizedReason: "Unlock the app",
+    allowsDeviceCredentialFallback: true
+) { result in
+    // Handle the result.
+}
+```
+
+Use `allowsDeviceCredentialFallback: false` when your app presents its own passcode screen after cancellation. Use `true` when the platform device credential should complete authentication directly.
+
+### Platform Notes
+
+#### Darwin
+* On iOS/iPadOS/macOS, SkipKit uses `LocalAuthentication.LAContext`.
+* When `allowsDeviceCredentialFallback` is `true`, the system uses `.deviceOwnerAuthentication`; otherwise, it uses `.deviceOwnerAuthenticationWithBiometrics`.
+
+iOS/iPadOS Apps using biometric authentication with Face ID must include `NSFaceIDUsageDescription` in their `Info.plist`:
+
+```xml
+<key>NSFaceIDUsageDescription</key>
+<string>Use Face ID to securely unlock the app.</string>
+```
+
+If Face ID is requested without this usage description, iOS/iPadOS will terminate the app. Touch ID does not require a separate usage-description key.
+
+#### Android
+* On Android, SkipKit uses AndroidX `BiometricPrompt` with strong biometric authenticators.
+* When `allowsDeviceCredentialFallback` is `true`, the system uses `BIOMETRIC_STRONG | DEVICE_CREDENTIAL`. In this mode, the prompt will not show a cancel button, because AndroidX does not allow a cancel button together with device credentials.
+
+Android apps using biometric authentication must include the biometric permission in their `AndroidManifest.xml`:
+
+```xml
+<uses-permission android:name="android.permission.USE_BIOMETRIC" />
+```
+
 ## HapticFeedback
 
 SkipKit provides a cross-platform haptic feedback API that works identically on iOS and Android. You define patterns using simple, platform-independent types, and SkipKit handles playback using [CoreHaptics](https://developer.apple.com/documentation/corehaptics) on iOS and [VibrationEffect.Composition](https://developer.android.com/reference/android/os/VibrationEffect.Composition) on Android.
@@ -924,144 +1102,6 @@ On iOS, `HapticFeedback` uses a `CHHapticEngine` instance that is created on fir
 
 On Android, patterns are converted to a `VibrationEffect.Composition` with the corresponding `PRIMITIVE_*` constants and played through the system `Vibrator` obtained from `VibratorManager`. For more details, see Android's [VibrationEffect documentation](https://developer.android.com/reference/android/os/VibrationEffect) and the guide on [custom haptic effects](https://developer.android.com/develop/ui/views/haptics/custom-haptic-effects).
 
-## SBOMView
-
-`SBOMView` is a SwiftUI view that renders a "Software Bill of Materials" (SBOM)
-screen for your app. It reads SPDX 2.3 JSON files generated by the
-`skip sbom create` command and presents the bundled software dependencies as a
-navigable list, with a detail view for each dependency that shows its license,
-version, supplier, checksums, and any further packages it pulls in.
-
-It is designed to be dropped straight into a Settings or Preferences screen via
-a `NavigationLink`:
-
-```swift
-import SwiftUI
-import SkipKit
-
-struct SettingsView: View {
-    var body: some View {
-        Form {
-            // …other settings…
-            NavigationLink("Bill of Materials") {
-                SBOMView(bundle: Bundle.module)
-            }
-        }
-    }
-}
-```
-
-### Generating SBOM resources
-
-Use the `skip sbom create` command to produce the SPDX files and place them
-inside the resources of the module that owns the SBOM screen (typically the
-same module that exposes your app's settings UI):
-
-```
-skip sbom create
-```
-
-The command produces both `sbom-darwin-ios.spdx.json` and
-`sbom-linux-android.spdx.json`. Drop them into your module's `Resources/`
-directory and make sure your `Package.swift` target processes that
-resources folder:
-
-```swift
-.target(
-    name: "MyAppUI",
-    dependencies: [.product(name: "SkipKit", package: "skip-kit")],
-    resources: [.process("Resources")]
-)
-```
-
-### Display modes
-
-`SBOMView` supports two display modes via the `SBOMDisplayMode` enum:
-
-- `.hierarchy` *(default)* — Shows only the **top-level** dependencies (the
-  packages your app depends on directly), and lets the user drill into each
-  one to see its transitive dependencies. The hierarchy is reconstructed from
-  the `DEPENDS_ON` relationships in the SPDX document, so the screen mirrors
-  the actual dependency tree of your app.
-- `.flat` — Shows **every** package in the SBOM as a single alphabetised
-  list, regardless of where it sits in the dependency tree. This is useful
-  for audits, search-and-find workflows, or for showing a complete catalogue
-  of every binary that ends up in your app.
-
-```swift
-// Hierarchy view (the default): top-level deps only, drill in for transitives
-NavigationLink("Bill of Materials") {
-    SBOMView(bundle: Bundle.module)
-}
-
-// Flat view: every package, sorted alphabetically
-NavigationLink("All Dependencies") {
-    SBOMView(bundle: Bundle.module, displayMode: .flat)
-}
-```
-
-In both modes the dependency lists are sorted alphabetically by package name
-(case-insensitive) for predictable presentation.
-
-### What the user sees
-
-The summary list shows each dependency's name, supplier, version, and
-declared license. Tapping a row pushes a detail view that includes:
-
-- **Package** — name, version, supplier, originator, purpose, SPDX ID
-- **License** — declared and concluded licenses, copyright text, and a
-  *"View License on spdx.org"* button that opens the corresponding page on
-  [spdx.org/licenses](https://spdx.org/licenses/) (e.g. tapping `EUPL-1.2`
-  opens `https://spdx.org/licenses/EUPL-1.2.html`) inside an in-app browser
-  (`SFSafariViewController` on iOS, Chrome Custom Tabs on Android). For
-  custom licenses identified by `LicenseRef-…`, the full license text and
-  any "see also" links are displayed inline from the SBOM's
-  `hasExtractedLicensingInfos` section.
-- **Dependencies** — the direct sub-dependencies of this package, each as a
-  navigation link to its own detail view. This is what makes the hierarchy
-  view navigable: you start at your top-level deps and walk down through the
-  tree.
-- **Source** — download location, homepage, description, summary
-- **External References** — `purl`, `swiftpm`, and other SPDX external refs
-- **Checksums** — SHA-1 / SHA-256 / etc. for each package archive
-
-The summary list also includes a *"Share Bill of Materials"* button that
-brings up the system share sheet so users (or auditors) can export the raw
-SPDX JSON for offline review.
-
-### Parsing SBOMs programmatically
-
-The same SPDX model used by `SBOMView` is also exposed for direct use, which
-is handy for tests, custom UI, or build-time tooling:
-
-```swift
-if let document = try SBOMDocument.load(from: Bundle.module) {
-    for package in document.topLevelPackages {
-        print("\(package.name ?? "?") \(package.versionInfo ?? "")")
-        print("  License: \(package.licenseDeclared ?? "NOASSERTION")")
-        for dep in document.directDependencies(of: package) {
-            print("    └── \(dep.name ?? "?")")
-        }
-    }
-}
-```
-
-The `SPDXLicense` helper provides utilities for working with SPDX license
-identifiers, including extracting a canonical id from compound expressions
-like `LGPL-3.0-only WITH LGPL-3.0-linking-exception` and constructing the
-corresponding `https://spdx.org/licenses/<id>.html` URL:
-
-```swift
-SPDXLicense.licensePageURL(for: "EUPL-1.2")
-// → https://spdx.org/licenses/EUPL-1.2.html
-
-SPDXLicense.canonicalIdentifier("MIT OR Apache-2.0")
-// → "MIT"
-
-SPDXLicense.isUnknown("NOASSERTION")
-// → true
-```
-
 ## Building
 
 This project is a Swift Package Manager module that uses the
@@ -1089,8 +1129,3 @@ The general flow for contributing to this and any other Skip package is:
 4. Push your changes to your fork and ensure the CI checks all pass in the Actions tab
 5. Add your name to the Skip [Contributor Agreement](https://github.com/skiptools/clabot-config)
 6. Open a Pull Request from your fork with a description of your changes
-
-## License
-
-This software is licensed under the 
-[Mozilla Public License 2.0](https://www.mozilla.org/MPL/).

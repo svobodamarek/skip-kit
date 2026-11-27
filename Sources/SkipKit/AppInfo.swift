@@ -1,5 +1,4 @@
 // Copyright 2025–2026 Skip
-// SPDX-License-Identifier: MPL-2.0
 #if !SKIP_BRIDGE
 import Foundation
 
@@ -265,7 +264,7 @@ private let _deviceModel: String = {
     uname(&systemInfo)
     return withUnsafePointer(to: &systemInfo.machine) {
         $0.withMemoryRebound(to: CChar.self, capacity: 1) {
-            String(validatingUTF8: $0) ?? "Unknown"
+            String(validatingCString: $0) ?? "Unknown"
         }
     }
     #else

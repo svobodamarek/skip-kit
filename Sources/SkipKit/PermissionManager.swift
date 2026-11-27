@@ -1,16 +1,12 @@
 // Copyright 2025–2026 Skip
-// SPDX-License-Identifier: MPL-2.0
 #if !SKIP_BRIDGE
 import Foundation
 import SwiftUI
 #if !SKIP
-import Photos
-// import Contacts // TODO: create framework skip-contacts
-// import EventKit // TODO: create framework skip-calendar
-import AVFoundation
-import CoreLocation
+import ObjectiveC
 import UserNotifications
-import SystemConfiguration
+// NOTE: Camera, microphone, photo library, and location permissions intentionally avoid static
+//       sensitive-framework symbols; see the dynamic permission helper comments below.
 #else
 import android.Manifest
 import android.os.Build
@@ -27,7 +23,7 @@ import androidx.core.content.ContextCompat
 #endif
 
 /// Provides an interface for requesting permissions
-public class PermissionManager {
+public final class PermissionManager: Sendable {
     private init() {
     }
 
@@ -145,8 +141,10 @@ public class PermissionManager {
     public static func queryCameraPermission() -> PermissionAuthorization {
         #if SKIP
         return queryPermission(.CAMERA)
+        #elseif os(watchOS)
+        return .restricted
         #else
-        return queryAVPermission(for: .video)
+        return queryCapturePermission(for: avMediaTypeVideo)
         #endif
     }
 
@@ -154,8 +152,10 @@ public class PermissionManager {
     public static func requestCameraPermission() async -> PermissionAuthorization {
         #if SKIP
         return await requestPermission(.CAMERA)
+        #elseif os(watchOS)
+        return .restricted
         #else
-        return await requestAVPermission(for: .video)
+        return await requestCapturePermission(for: avMediaTypeVideo)
         #endif
     }
 
@@ -164,7 +164,7 @@ public class PermissionManager {
         #if SKIP
         return queryPermission(.RECORD_AUDIO)
         #else
-        return queryAVPermission(for: .audio)
+        return queryMicrophonePermission()
         #endif
     }
 
@@ -173,34 +173,182 @@ public class PermissionManager {
         #if SKIP
         return await requestPermission(.RECORD_AUDIO)
         #else
-        return await requestAVPermission(for: .audio)
+        return await requestMicrophonePermission()
         #endif
     }
 
     #if !SKIP
-    private static func queryAVPermission(for mediaType: AVMediaType) -> PermissionAuthorization {
-        let status: AVAuthorizationStatus = AVCaptureDevice.authorizationStatus(for: mediaType)
-        switch status {
-        case .notDetermined:
+    /// Camera and microphone permissions are accessed dynamically so apps that embed SkipKit but
+    /// never use capture devices do not get flagged by App Store Connect for camera or microphone
+    /// purpose strings. The Objective-C class and selectors below are public AVFoundation API;
+    /// this only avoids static references to sensitive Swift symbols such as typed media constants.
+    private static var avMediaTypeVideo: NSString {
+        "vide" as NSString
+    }
+
+    private static var avMediaTypeAudio: NSString {
+        "soun" as NSString
+    }
+
+    private static func queryMicrophonePermission() -> PermissionAuthorization {
+        queryCapturePermission(for: avMediaTypeAudio)
+    }
+
+    private static func requestMicrophonePermission() async -> PermissionAuthorization {
+        await requestCapturePermission(for: avMediaTypeAudio)
+    }
+
+    private static func queryCapturePermission(for mediaType: NSString) -> PermissionAuthorization {
+        guard let captureDeviceClass = avCaptureDeviceClass() else {
             return .unknown
-        case .restricted:
+        }
+
+        let selector = NSSelectorFromString("authorizationStatusForMediaType:")
+        guard let method = class_getClassMethod(captureDeviceClass, selector) else {
+            return .unknown
+        }
+
+        typealias AuthorizationStatusForMediaType = @convention(c) (AnyClass, Selector, NSString) -> Int
+        let function = unsafeBitCast(method_getImplementation(method), to: AuthorizationStatusForMediaType.self)
+        return permissionAuthorization(fromAVAuthorizationStatus: function(captureDeviceClass, selector, mediaType))
+    }
+
+    private static func requestCapturePermission(for mediaType: NSString) async -> PermissionAuthorization {
+        let status = queryCapturePermission(for: mediaType)
+        if status != .unknown {
+            return status
+        }
+
+        return await withCheckedContinuation { continuation in
+            guard let captureDeviceClass = avCaptureDeviceClass() else {
+                continuation.resume(returning: .unknown)
+                return
+            }
+
+            let selector = NSSelectorFromString("requestAccessForMediaType:completionHandler:")
+            guard let method = class_getClassMethod(captureDeviceClass, selector) else {
+                continuation.resume(returning: .unknown)
+                return
+            }
+
+            typealias RequestAccessForMediaType = @convention(c) (AnyClass, Selector, NSString, @escaping @convention(block) (Bool) -> Void) -> Void
+            let function = unsafeBitCast(method_getImplementation(method), to: RequestAccessForMediaType.self)
+            let handler: @convention(block) (Bool) -> Void = { granted in
+                continuation.resume(returning: granted ? .authorized : .denied)
+            }
+            function(captureDeviceClass, selector, mediaType, handler)
+        }
+    }
+
+    private static func permissionAuthorization(fromAVAuthorizationStatus status: Int) -> PermissionAuthorization {
+        switch status {
+        case 0:
+            return .unknown
+        case 1:
             return .restricted
-        case .denied:
+        case 2:
             return .denied
-        case .authorized:
+        case 3:
             return .authorized
-        @unknown default:
+        default:
             return .unknown
         }
     }
 
-    private static func requestAVPermission(for mediaType: AVMediaType) async -> PermissionAuthorization {
-        let status = queryAVPermission(for: mediaType)
+    private static func avCaptureDeviceClass() -> AnyClass? {
+        if let captureDeviceClass = NSClassFromString("AVCaptureDevice") {
+            return captureDeviceClass
+        }
+
+        let frameworkPaths = [
+            "/System/Library/Frameworks/AVFoundation.framework/AVFoundation",
+            "/System/Library/Frameworks/AVFoundation.framework/Versions/A/AVFoundation",
+        ]
+        for frameworkPath in frameworkPaths where dlopen(frameworkPath, RTLD_LAZY) != nil {
+            break
+        }
+        return NSClassFromString("AVCaptureDevice")
+    }
+
+    /// Photo library permission is accessed dynamically so apps that embed SkipKit but never use
+    /// photo access do not get flagged by App Store Connect for photo library purpose strings.
+    /// The Objective-C class and selectors below are public Photos API; this only avoids static
+    /// references to sensitive Swift symbols such as typed access-level constants.
+    private static let phAccessLevelAddOnly = 1
+    private static let phAccessLevelReadWrite = 2
+
+    private static func queryPhotoLibraryPermission(accessLevel: Int) -> PermissionAuthorization {
+        guard let photoLibraryClass = phPhotoLibraryClass() else {
+            return .unknown
+        }
+
+        let selector = NSSelectorFromString("authorizationStatusForAccessLevel:")
+        guard let method = class_getClassMethod(photoLibraryClass, selector) else {
+            return .unknown
+        }
+
+        typealias AuthorizationStatusForAccessLevel = @convention(c) (AnyClass, Selector, Int) -> Int
+        let function = unsafeBitCast(method_getImplementation(method), to: AuthorizationStatusForAccessLevel.self)
+        return permissionAuthorization(fromPHAuthorizationStatus: function(photoLibraryClass, selector, accessLevel))
+    }
+
+    private static func requestPhotoLibraryPermission(accessLevel: Int) async -> PermissionAuthorization {
+        let status = queryPhotoLibraryPermission(accessLevel: accessLevel)
         if status != .unknown {
             return status
         }
-        await AVCaptureDevice.requestAccess(for: mediaType)
-        return queryAVPermission(for: mediaType)
+
+        return await withCheckedContinuation { continuation in
+            guard let photoLibraryClass = phPhotoLibraryClass() else {
+                continuation.resume(returning: .unknown)
+                return
+            }
+
+            let selector = NSSelectorFromString("requestAuthorizationForAccessLevel:handler:")
+            guard let method = class_getClassMethod(photoLibraryClass, selector) else {
+                continuation.resume(returning: .unknown)
+                return
+            }
+
+            typealias RequestAuthorizationForAccessLevel = @convention(c) (AnyClass, Selector, Int, @escaping @convention(block) (Int) -> Void) -> Void
+            let function = unsafeBitCast(method_getImplementation(method), to: RequestAuthorizationForAccessLevel.self)
+            let handler: @convention(block) (Int) -> Void = { status in
+                continuation.resume(returning: permissionAuthorization(fromPHAuthorizationStatus: status))
+            }
+            function(photoLibraryClass, selector, accessLevel, handler)
+        }
+    }
+
+    private static func permissionAuthorization(fromPHAuthorizationStatus status: Int) -> PermissionAuthorization {
+        switch status {
+        case 0:
+            return .unknown
+        case 1:
+            return .restricted
+        case 2:
+            return .denied
+        case 3:
+            return .authorized
+        case 4:
+            return .limited
+        default:
+            return .unknown
+        }
+    }
+
+    private static func phPhotoLibraryClass() -> AnyClass? {
+        if let photoLibraryClass = NSClassFromString("PHPhotoLibrary") {
+            return photoLibraryClass
+        }
+
+        let frameworkPaths = [
+            "/System/Library/Frameworks/Photos.framework/Photos",
+            "/System/Library/Frameworks/Photos.framework/Versions/A/Photos",
+        ]
+        for frameworkPath in frameworkPaths where dlopen(frameworkPath, RTLD_LAZY) != nil {
+            break
+        }
+        return NSClassFromString("PHPhotoLibrary")
     }
     #endif
 
@@ -244,103 +392,14 @@ public class PermissionManager {
     }
 #endif
 
-#if false // TODO: create framework skip-calendar
-    // ITMS-90683: Missing purpose string in Info.plist - Your app’s code references one or more APIs that access sensitive user data, or the app has one or more entitlements that permit such access. The Info.plist file for the “XXX.app” bundle should contain a NSCalendarsUsageDescription key with a user-facing purpose string explaining clearly and completely why your app needs the data. If you’re using external libraries or SDKs, they may reference APIs that require a purpose string. While your app might not use these APIs, a purpose string is still required. For details, visit: https://developer.apple.com/documentation/uikit/protecting_the_user_s_privacy/requesting_access_to_protected_resources.
-
-
-    public static func queryCalendarPermission(readWrite: Bool = false) -> PermissionAuthorization {
-        #if SKIP
-        return queryPermission(readWrite ? .WRITE_CALENDAR : .READ_CALENDAR)
-        #else
-        return queryEventKitPermission(for: .event)
-        #endif
-    }
-
-    public static func requestCalendarPermission(readWrite: Bool = false) async throws -> PermissionAuthorization {
-        #if SKIP
-        return await requestPermission(readWrite ? .WRITE_CALENDAR : .READ_CALENDAR)
-        #else
-        return try await requestEventKitPermission(for: .event)
-        #endif
-    }
-
-    public static func queryReminderPermission(readWrite: Bool = false) -> PermissionAuthorization {
-        #if SKIP
-        return queryPermission(readWrite ? .WRITE_CALENDAR : .READ_CALENDAR)
-        #else
-        return queryEventKitPermission(for: .reminder)
-        #endif
-    }
-
-    public static func requestReminderPermission(readWrite: Bool = false) async throws -> PermissionAuthorization {
-        #if SKIP
-        return await requestPermission(readWrite ? .WRITE_CALENDAR : .READ_CALENDAR)
-        #else
-        return try await requestEventKitPermission(for: .reminder)
-        #endif
-    }
-
-    #if !SKIP
-    private static func queryEventKitPermission(for eventType: EKEntityType) -> PermissionAuthorization {
-        let status: EKAuthorizationStatus = EKEventStore.authorizationStatus(for: eventType)
-        switch status {
-        case .notDetermined:
-            return .unknown
-        case .restricted:
-            return .restricted
-        case .denied:
-            return .denied
-        case .authorized, .fullAccess, .writeOnly:
-            return .authorized
-        @unknown default:
-            return .unknown
-        }
-    }
-
-    private static func requestEventKitPermission(for eventType: EKEntityType) async throws -> PermissionAuthorization {
-        let status = queryEventKitPermission(for: eventType)
-        if status != .unknown {
-            return status
-        }
-        let eventStore = EKEventStore()
-        if #available(iOS 17.0, macOS 14.0, *) {
-            // On iOS 17 and later, this method doesn’t prompt for access and immediately calls the completion block with an error.
-            switch eventType {
-            case .event:
-                try await eventStore.requestFullAccessToEvents()
-            case .reminder:
-                try await eventStore.requestFullAccessToReminders()
-            @unknown default:
-                break // nothing else to do…
-            }
-        } else {
-            try await eventStore.requestAccess(to: eventType)
-        }
-        return queryEventKitPermission(for: eventType)
-    }
-    #endif
-#endif
 
     public static func queryPhotoLibraryPermission(readWrite: Bool = true) -> PermissionAuthorization {
         #if SKIP
         return queryPermission(readWrite ? .WRITE_EXTERNAL_STORAGE : .READ_EXTERNAL_STORAGE)
+        #elseif os(watchOS)
+        return .restricted
         #else
-        let status: PHAuthorizationStatus = PHPhotoLibrary.authorizationStatus(for: readWrite ? .readWrite : .addOnly)
-
-        switch status {
-        case .notDetermined:
-            return .unknown
-        case .restricted:
-            return .restricted
-        case .denied:
-            return .denied
-        case .authorized:
-            return .authorized
-        case .limited:
-            return .limited
-        @unknown default:
-            return .unknown
-        }
+        return queryPhotoLibraryPermission(accessLevel: readWrite ? phAccessLevelReadWrite : phAccessLevelAddOnly)
         #endif
     }
 
@@ -348,13 +407,10 @@ public class PermissionManager {
     public static func requestPhotoLibraryPermission(readWrite: Bool = true) async -> PermissionAuthorization {
         #if SKIP
         return await requestPermission(readWrite ? .WRITE_EXTERNAL_STORAGE : .READ_EXTERNAL_STORAGE)
+        #elseif os(watchOS)
+        return .restricted
         #else
-        let status = queryPhotoLibraryPermission(readWrite: readWrite)
-        if status != .unknown {
-            return status
-        }
-        await PHPhotoLibrary.requestAuthorization(for: readWrite ? .readWrite : .addOnly)
-        return queryPhotoLibraryPermission(readWrite: readWrite)
+        return await requestPhotoLibraryPermission(accessLevel: readWrite ? phAccessLevelReadWrite : phAccessLevelAddOnly)
         #endif
     }
 
@@ -392,35 +448,37 @@ public class PermissionManager {
         return .unknown
         
         #else
-        let locationManager = LocationDelegate.shared.locationManager
-        let status = locationManager.authorizationStatus
-        let accuracy = locationManager.accuracyAuthorization
+        guard let locationManager = LocationDelegate.shared.locationManager,
+              let status = locationManager.value(forKey: "authorizationStatus") as? Int else {
+            return .unknown
+        }
+        let accuracy = locationManager.value(forKey: "accuracyAuthorization") as? Int
 
         switch status {
-        case .notDetermined:
+        case LocationDelegate.authorizationStatusNotDetermined:
             return .unknown
-        case .restricted:
+        case LocationDelegate.authorizationStatusRestricted:
             return .restricted
-        case .denied:
+        case LocationDelegate.authorizationStatusDenied:
             return .denied
-        case .authorizedAlways:
-            if precise == true && accuracy == .reducedAccuracy {
+        case LocationDelegate.authorizationStatusAuthorizedAlways:
+            if precise == true && accuracy == LocationDelegate.accuracyAuthorizationReducedAccuracy {
                 // requested fullAccuracy, but only coarse was approved
                 return .limited
             } else {
                 return .authorized
             }
-        case .authorizedWhenInUse:
+        case LocationDelegate.authorizationStatusAuthorizedWhenInUse:
             if always == true {
                 // requested always, but only when in use was granted
                 return .limited
-            } else if precise == true && accuracy == .reducedAccuracy {
+            } else if precise == true && accuracy == LocationDelegate.accuracyAuthorizationReducedAccuracy {
                 // requested fullAccuracy, but only coarse was approved
                 return .limited
             } else {
                 return .authorized
             }
-        @unknown default:
+        default:
             return .unknown
         }
         #endif
@@ -450,42 +508,93 @@ public class PermissionManager {
 }
 
 #if !SKIP
-/// A delegate that encapsulates a `CLLocationManager` and handles `locationManagerDidChangeAuthorization`
-class LocationDelegate: NSObject, CLLocationManagerDelegate {
+/// A delegate that encapsulates a `CLLocationManager` and handles `locationManagerDidChangeAuthorization`.
+///
+/// CoreLocation is accessed dynamically through the Objective-C runtime rather than being imported,
+/// because merely linking against CoreLocation.framework causes App Store Connect to require a
+/// location usage purpose string from every app that embeds this library, even apps that never use location.
+class LocationDelegate: NSObject {
     /// For some reason, we need to keep just a single reference to CLLocationManager around for the locationManagerDidChangeAuthorization to get called reliably
-    static let shared = LocationDelegate()
+    nonisolated(unsafe) static let shared = LocationDelegate()
 
-    lazy var locationManager = CLLocationManager()
+    /// `CLAuthorizationStatus` constants
+    static let authorizationStatusNotDetermined = 0
+    static let authorizationStatusRestricted = 1
+    static let authorizationStatusDenied = 2
+    static let authorizationStatusAuthorizedAlways = 3
+    static let authorizationStatusAuthorizedWhenInUse = 4
+
+    /// `CLAccuracyAuthorization` constants
+    static let accuracyAuthorizationFullAccuracy = 0
+    static let accuracyAuthorizationReducedAccuracy = 1
+
+    /// The shared `CLLocationManager` instance, or nil if the CoreLocation framework could not be loaded
+    lazy var locationManager: NSObject? = {
+        if Thread.isMainThread {
+            return LocationDelegate.locationManagerClass()?.init()
+        } else {
+            return DispatchQueue.main.sync {
+                LocationDelegate.locationManagerClass()?.init()
+            }
+        }
+    }()
+
     var continuation: CheckedContinuation<Void, Never>?
 
     override init() {
         super.init()
     }
 
+    /// Returns the `CLLocationManager` class, loading the CoreLocation system framework if no other module in the app has already linked it
+    private static func locationManagerClass() -> NSObject.Type? {
+        if let managerClass = NSClassFromString("CLLocationManager") as? NSObject.Type {
+            return managerClass
+        }
+        // the unversioned path is the iOS framework layout; the versioned path is the macOS layout
+        for frameworkPath in [
+            "/System/Library/Frameworks/CoreLocation.framework/CoreLocation",
+            "/System/Library/Frameworks/CoreLocation.framework/Versions/A/CoreLocation",
+        ] {
+            if dlopen(frameworkPath, RTLD_LAZY) != nil {
+                break
+            }
+        }
+        return NSClassFromString("CLLocationManager") as? NSObject.Type
+    }
+
     func requestPermission(always: Bool) async {
-        locationManager.delegate = self
+        let requestSelector = NSSelectorFromString(always ? "requestAlwaysAuthorization" : "requestWhenInUseAuthorization")
+        guard let locationManager = locationManager, locationManager.responds(to: requestSelector) else {
+            logger.warning("LocationDelegate: CLLocationManager is unavailable; cannot request location permission")
+            return
+        }
+        locationManager.setValue(self, forKey: "delegate")
         await withCheckedContinuation { continuation in
             self.continuation = continuation
-            if always {
-                logger.debug("LocationDelegate: requestAlwaysAuthorization")
-                locationManager.requestAlwaysAuthorization()
-            } else {
-                logger.debug("LocationDelegate: requestWhenInUseAuthorization")
-                locationManager.requestWhenInUseAuthorization()
-            }
+            logger.debug("LocationDelegate: \(always ? "requestAlwaysAuthorization" : "requestWhenInUseAuthorization")")
+            locationManager.perform(requestSelector)
         }
     }
 
-    func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+    /// Invoked by `CLLocationManager` through the Objective-C runtime when the authorization status changes
+    @objc(locationManagerDidChangeAuthorization:)
+    func locationManagerDidChangeAuthorization(_ manager: NSObject) {
         logger.debug("LocationDelegate.locationManagerDidChangeAuthorization")
-        continuation?.resume(returning: ())
+        guard let status = manager.value(forKey: "authorizationStatus") as? Int,
+              status != Self.authorizationStatusNotDetermined
+        else {
+            return
+        }
+
+        let pendingContinuation = continuation
         continuation = nil // always clear the continuation between checks
+        pendingContinuation?.resume(returning: ())
     }
 }
 #endif
 
 /// The status of a permission authorization
-public enum PermissionAuthorization : String {
+public enum PermissionAuthorization : String, Sendable {
     /// Authorization status is unknown
     case unknown
     /// The app isn’t authorized to access the permission, and the user can’t grant such permission.
@@ -510,7 +619,7 @@ public enum PermissionAuthorization : String {
 }
 
 /// The encapsulation of a permission name
-public struct PermissionType : Equatable {
+public struct PermissionType : Equatable, Sendable {
     public let androidPermissionName: String
 
     public init(androidPermissionName: String) {

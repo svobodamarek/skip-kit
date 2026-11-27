@@ -1,7 +1,9 @@
 // Copyright 2025–2026 Skip
-// SPDX-License-Identifier: MPL-2.0
 #if !SKIP_BRIDGE
 import Foundation
+#if os(watchOS)
+import WatchKit
+#endif
 import SwiftUI
 
 #if SKIP
@@ -14,7 +16,7 @@ import android.os.Build
 import android.util.DisplayMetrics
 import android.view.WindowManager
 #else
-#if canImport(UIKit)
+#if canImport(UIKit) && !os(watchOS)
 import UIKit
 #endif
 #if canImport(Network)
@@ -89,8 +91,10 @@ public final class DeviceInfo {
         let context = ProcessInfo.processInfo.androidContext
         let dm = context.getResources().getDisplayMetrics()
         return Double(dm.widthPixels) / Double(dm.density)
-        #elseif canImport(UIKit)
-        return Double(UIScreen.main.bounds.width)
+        #elseif os(watchOS)
+        return Double(WKInterfaceDevice.current().screenBounds.width)
+        #elseif canImport(UIKit) && !os(watchOS)
+        return MainActor.assumeIsolated { Double(UIScreen.main.bounds.width) }
         #elseif os(macOS)
         return Double(NSScreen.main?.frame.width ?? 0)
         #else
@@ -104,8 +108,10 @@ public final class DeviceInfo {
         let context = ProcessInfo.processInfo.androidContext
         let dm = context.getResources().getDisplayMetrics()
         return Double(dm.heightPixels) / Double(dm.density)
-        #elseif canImport(UIKit)
-        return Double(UIScreen.main.bounds.height)
+        #elseif os(watchOS)
+        return Double(WKInterfaceDevice.current().screenBounds.height)
+        #elseif canImport(UIKit) && !os(watchOS)
+        return MainActor.assumeIsolated { Double(UIScreen.main.bounds.height) }
         #elseif os(macOS)
         return Double(NSScreen.main?.frame.height ?? 0)
         #else
@@ -118,8 +124,10 @@ public final class DeviceInfo {
         #if SKIP
         let context = ProcessInfo.processInfo.androidContext
         return Double(context.getResources().getDisplayMetrics().density)
-        #elseif canImport(UIKit)
-        return Double(UIScreen.main.scale)
+        #elseif os(watchOS)
+        return Double(WKInterfaceDevice.current().screenScale)
+        #elseif canImport(UIKit) && !os(watchOS)
+        return MainActor.assumeIsolated { Double(UIScreen.main.scale) }
         #elseif os(macOS)
         return Double(NSScreen.main?.backingScaleFactor ?? 1.0)
         #else
@@ -145,13 +153,15 @@ public final class DeviceInfo {
         } else {
             return .phone
         }
-        #elseif canImport(UIKit)
-        switch UIDevice.current.userInterfaceIdiom {
-        case .phone: return .phone
-        case .pad: return .tablet
-        case .tv: return .tv
-        case .mac: return .desktop
-        default: return .unknown
+        #elseif canImport(UIKit) && !os(watchOS)
+        return MainActor.assumeIsolated {
+            switch UIDevice.current.userInterfaceIdiom {
+            case .phone: return .phone
+            case .pad: return .tablet
+            case .tv: return .tv
+            case .mac: return .desktop
+            default: return .unknown
+            }
         }
         #elseif os(macOS)
         return .desktop
@@ -208,7 +218,7 @@ public final class DeviceInfo {
         uname(&systemInfo)
         return withUnsafePointer(to: &systemInfo.machine) {
             $0.withMemoryRebound(to: CChar.self, capacity: 1) {
-                String(validatingUTF8: $0) ?? "Unknown"
+                String(validatingCString: $0) ?? "Unknown"
             }
         }
         #else
@@ -230,14 +240,16 @@ public final class DeviceInfo {
         let level = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
         if level < 0 { return nil }
         return Double(level) / 100.0
-        #elseif canImport(UIKit)
-        let device = UIDevice.current
-        let wasEnabled = device.isBatteryMonitoringEnabled
-        device.isBatteryMonitoringEnabled = true
-        let level = device.batteryLevel
-        if !wasEnabled { device.isBatteryMonitoringEnabled = false }
-        if level < 0 { return nil }
-        return Double(level)
+        #elseif canImport(UIKit) && !os(watchOS)
+        return MainActor.assumeIsolated {
+            let device = UIDevice.current
+            let wasEnabled = device.isBatteryMonitoringEnabled
+            device.isBatteryMonitoringEnabled = true
+            let level = device.batteryLevel
+            if !wasEnabled { device.isBatteryMonitoringEnabled = false }
+            if level < 0 { return nil }
+            return Double(level)
+        }
         #else
         return nil
         #endif
@@ -257,18 +269,20 @@ public final class DeviceInfo {
             return level >= 100 ? .full : .charging
         }
         return .unplugged
-        #elseif canImport(UIKit)
-        let device = UIDevice.current
-        let wasEnabled = device.isBatteryMonitoringEnabled
-        device.isBatteryMonitoringEnabled = true
-        let state = device.batteryState
-        if !wasEnabled { device.isBatteryMonitoringEnabled = false }
-        switch state {
-        case .unplugged: return .unplugged
-        case .charging: return .charging
-        case .full: return .full
-        case .unknown: return .unknown
-        @unknown default: return .unknown
+        #elseif canImport(UIKit) && !os(watchOS)
+        return MainActor.assumeIsolated {
+            let device = UIDevice.current
+            let wasEnabled = device.isBatteryMonitoringEnabled
+            device.isBatteryMonitoringEnabled = true
+            let state = device.batteryState
+            if !wasEnabled { device.isBatteryMonitoringEnabled = false }
+            switch state {
+            case .unplugged: return .unplugged
+            case .charging: return .charging
+            case .full: return .full
+            case .unknown: return .unknown
+            @unknown default: return .unknown
+            }
         }
         #else
         return .unknown
@@ -289,16 +303,17 @@ public final class DeviceInfo {
         #elseif canImport(Network)
         let monitor = NWPathMonitor()
         let queue = DispatchQueue(label: "skip.kit.network.snapshot")
-        var result: NetworkStatus = .offline
+        final class Box: @unchecked Sendable { var value: NetworkStatus = .offline }
+        let result = Box()
         let semaphore = DispatchSemaphore(value: 0)
         monitor.pathUpdateHandler = { path in
-            result = Self.mapNWPath(path)
+            result.value = Self.mapNWPath(path)
             semaphore.signal()
         }
         monitor.start(queue: queue)
         _ = semaphore.wait(timeout: .now() + 1.0)
         monitor.cancel()
-        return result
+        return result.value
         #else
         return .offline
         #endif
